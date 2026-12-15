@@ -99,7 +99,7 @@ if (!fs.existsSync(nodeDirectory))
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      'Expand-Archive -LiteralPath $env:GATEWAY_NODE_ARCHIVE -DestinationPath $env:GATEWAY_NODE_TOOLS',
+      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:GATEWAY_NODE_ARCHIVE, $env:GATEWAY_NODE_TOOLS)",
     ],
     work,
     { ...process.env, GATEWAY_NODE_ARCHIVE: archive, GATEWAY_NODE_TOOLS: toolchain },
