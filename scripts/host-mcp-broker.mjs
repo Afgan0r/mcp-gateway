@@ -323,7 +323,9 @@ async function run() {
             supplied.length !== expected.length ||
             !timingSafeEqual(supplied, expected) ||
             !['open', 'health', 'releaseSession', 'shutdown'].includes(frame.op) ||
-            Object.keys(frame).some((key) => !['op', 'token', 'server', 'sessionId'].includes(key))
+            Object.keys(frame).some(
+              (key) => !['op', 'token', 'server', 'sessionId', 'workspace'].includes(key),
+            )
           )
             return reject();
           clearTimeout(handshake);
@@ -366,11 +368,22 @@ async function run() {
             return reject();
           const item = config.servers.get(frame.server);
           if (!item) return reject();
+          const env = childEnvironment(item.env);
+          if (frame.workspace !== undefined) {
+            if (
+              item.env.MCPHUB_WORKSPACE_PROTOCOL !== '1' ||
+              typeof frame.workspace !== 'string' ||
+              frame.workspace.length > 32768 ||
+              !/^[A-Za-z0-9_-]+$/.test(frame.workspace)
+            )
+              return reject();
+            env.MCPHUB_WORKSPACE_REQUEST = frame.workspace;
+          }
           dockerWrapper = trustedDockerWrapper(item);
           result = { close, status: 'active', settledAt: 0 };
           results.set(frame.sessionId, result);
           child = spawn(item.command, item.args, {
-            env: childEnvironment(item.env),
+            env,
             cwd: item.cwd,
             stdio: dockerWrapper ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['pipe', 'pipe', 'pipe'],
             detached: process.platform === 'linux',

@@ -191,6 +191,9 @@ async function runRelay() {
             ? 'releaseSession'
             : 'open',
       token,
+      ...(!control && !health && process.env.MCPHUB_WORKSPACE_REQUEST
+        ? { workspace: process.env.MCPHUB_WORKSPACE_REQUEST }
+        : {}),
       ...(health || shutdownControl ? {} : { sessionId, ...(control ? {} : { server: args[1] }) }),
     }),
   );

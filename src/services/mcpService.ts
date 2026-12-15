@@ -18,6 +18,7 @@ import {
   remainingListTtl,
 } from '../utils/listFreshness.js';
 import { expandServerConfig, getServerEnvironment } from './serverConfigEnvironment.js';
+import { resolveWorkspace, workspaceConfig, workspaceEnabled } from './workspaceRuntimeService.js';
 import { getMcpRequestGroup } from '../utils/mcpRequestGroup.js';
 import { revalidateUpstreamList, type UpstreamList } from './upstreamListRefresh.js';
 import { LegacyMcpClient } from '../clients/legacyMcpClient.js';
@@ -1015,6 +1016,16 @@ const assertPersistentCatalogSupported = (conf: ServerConfig): void => {
 };
 
 const applyRuntimeRetention = <T extends ServerConfig>(conf: T): T => {
+  if (
+    workspaceEnabled(conf) &&
+    (conf.retentionPolicy !== 'idle' ||
+      conf.inheritEnv !== false ||
+      conf.catalogMode !== 'persistent')
+  ) {
+    throw new Error(
+      'Workspace routing requires isolated environment, idle retention and persistent discovery',
+    );
+  }
   if (conf.retentionPolicy === undefined) return conf;
   if (
     !['idle', 'explicit'].includes(conf.retentionPolicy) ||
@@ -1369,13 +1380,13 @@ const runtimeCorrelation = (request: any, extra: any): string => {
   return correlation;
 };
 
-const acquireRuntimeOwner = (info: ServerInfo, request: any, extra: any) => {
+const acquireRuntimeOwner = (info: ServerInfo, request: any, extra: any, workspace?: string) => {
   if (retentionShutdown)
     throw new Error('Gateway is shutting down; new runtime work is unavailable');
   const conf = applyRuntimeRetention(info.config!);
   return runtimeOwners.acquire({
     scope: runtimeScope(),
-    correlation: runtimeCorrelation(request, extra),
+    correlation: workspace ?? runtimeCorrelation(request, extra),
     serverName: info.name,
     retentionPolicy: conf.retentionPolicy!,
     idleTimeoutMs: conf.idleTimeoutMs,
@@ -1467,6 +1478,7 @@ const acquireClientState = (
 
 // Prompt and resource operations use exactly the state key used by tool calls.
 const acquireOperationClient = async (info: ServerInfo, request: any, extra: any) => {
+  if (workspaceEnabled(info.config)) throw new Error('Workspace routing supports tools only');
   while (catalogRefreshes.has(info)) await catalogRefreshes.get(info);
   if (info.config?.retentionPolicy) return acquireRuntimeClient(info, request, extra);
   const releaseDemand = beginOnDemandToolCall(info);
@@ -1531,6 +1543,22 @@ export const updateServerToolsCache = (
   options?: { reportEmbeddingProgress?: boolean; restored?: boolean },
 ): void => {
   if (!options?.restored) recordCapabilitySnapshot(serverInfo, tools);
+  if (workspaceEnabled(serverInfo.config)) {
+    tools = tools.map((tool) => ({
+      ...tool,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...tool.inputSchema.properties,
+          workspace_root: {
+            type: 'string',
+            description:
+              'Absolute trusted workspace directory. Required without file_path. Otherwise inferred from Git.',
+          },
+        },
+      },
+    }));
+  }
   serverInfo.tools = preserveListFreshness(
     tools,
     tools.map((tool) => normalizeToolForCache(serverInfo.name, tool)),
@@ -5263,6 +5291,20 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
   let releaseOnDemandToolCall: (() => void) | undefined;
   let clientStateLease: ReturnType<typeof acquireClientState> | undefined;
   let runtimeOwnerLease: ReturnType<typeof acquireRuntimeOwner> | undefined;
+  const prepareWorkspace = async (info: ServerInfo, args: Record<string, unknown>) => {
+    if (!info.config || !workspaceEnabled(info.config)) return info;
+    const scope = runtimeScope();
+    const resolver = await createTransportFromConfig(
+      info.name,
+      workspaceConfig(info.config, 'resolve'),
+    );
+    const root = await resolveWorkspace(resolver, args);
+    const correlation = 'workspace:' + createHash('sha256').update(root).digest('hex');
+    await runtimeOwners.waitForIdleClose(scope, correlation, info.name);
+    runtimeOwnerLease = acquireRuntimeOwner(info, request, extra, correlation);
+    delete args.workspace_root;
+    return { ...info, config: workspaceConfig(info.config, root) };
+  };
   const getToolStateId = (info: ServerInfo, legacyId: string | undefined): string | undefined => {
     if (info.config?.retentionPolicy) {
       runtimeOwnerLease ??= acquireRuntimeOwner(info, request, extra);
@@ -5378,7 +5420,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
 
       setMetricsServer(targetServerInfo.name);
       while (catalogRefreshes.has(targetServerInfo)) await catalogRefreshes.get(targetServerInfo);
-      if (targetServerInfo.config?.retentionPolicy) {
+      if (targetServerInfo.config?.retentionPolicy && !workspaceEnabled(targetServerInfo.config)) {
         const closing = waitForIdleRuntimeOwner(targetServerInfo, request, extra);
         if (closing) await closing;
       }
@@ -5530,6 +5572,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
         targetServerInfo.config?.perSessionClient &&
         !hasPersonalAuthentication(targetServerInfo.config)
       ) {
+        const routed = await prepareWorkspace(targetServerInfo, toolArgs ?? {});
         const stateId = getToolStateId(targetServerInfo, sessionId);
         if (!stateId) {
           throw new Error(
@@ -5538,7 +5581,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
         }
         const isolated = await getOrCreateIsolatedClient(
           stateId,
-          targetServerInfo,
+          routed,
           extra.mcpReq && !requestContextService.getRequestContext()?.stateless
             ? servers[sessionId]
             : undefined,
@@ -5638,7 +5681,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
     assertToolAvailableForRoute(tool, appsRouteContext);
     setMetricsServer(serverInfo.name);
     while (catalogRefreshes.has(serverInfo)) await catalogRefreshes.get(serverInfo);
-    if (serverInfo.config?.retentionPolicy) {
+    if (serverInfo.config?.retentionPolicy && !workspaceEnabled(serverInfo.config)) {
       const closing = waitForIdleRuntimeOwner(serverInfo, request, extra);
       if (closing) await closing;
     }
@@ -5774,6 +5817,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
     // For servers with perSessionClient: true, use a per-session dedicated client
     let isolatedCtx: IsolatedClientContext | undefined;
     if (serverInfo.config?.perSessionClient && !hasPersonalAuthentication(serverInfo.config)) {
+      const routed = await prepareWorkspace(serverInfo, request.params.arguments ?? {});
       const stateId = getToolStateId(serverInfo, sessionId);
       if (!stateId) {
         throw new Error(
@@ -5782,7 +5826,7 @@ const handleCallToolRequestImpl = async (request: any, extra: any) => {
       }
       const isolated = await getOrCreateIsolatedClient(
         stateId,
-        serverInfo,
+        routed,
         extra.mcpReq && !requestContextService.getRequestContext()?.stateless
           ? servers[sessionId]
           : undefined,

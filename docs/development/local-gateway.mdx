@@ -52,6 +52,18 @@ before using these controls. Anonymous access, personal-authentication servers,
 passthrough-header discovery and non-stdio transports are outside this prototype;
 unsupported opt-ins fail closed.
 
+## Share a workspace runtime
+
+For a trusted host launcher implementing the workspace protocol, set `MCPHUB_WORKSPACE_PROTOCOL=1` in the server's explicit environment on both the relay and host. Require persistent discovery, idle retention and `inheritEnv: false`. Use a dedicated authenticated route. Sessions in one credential, principal and route scope share a runtime only for the same canonical host root. Use an explicit owner ID for manual release. This mode supports tools only.
+
+The gateway adds an optional absolute `workspace_root` argument, required when the host cannot infer the workspace from `file_path`. The launcher receives three modes:
+
+- Without `MCPHUB_WORKSPACE_REQUEST`, expose the stable discovery catalog in a neutral directory.
+- With the base64url encoding of `resolve`, read one JSON-RPC `workspace/resolve` request containing the two path parameters. Verify the file, canonical root and host trust on every request. Return `{"jsonrpc":"2.0","id":1,"result":{"root":"/canonical/path"}}` or exit on failure.
+- With a base64url-encoded absolute root, recheck trust and start the fixed tool command there. Never accept executable or environment overrides from tool arguments.
+
+The gateway consumes `workspace_root` before forwarding the call. A host policy change can deny future calls while an existing process awaits idle cleanup. Explicitly release that owner if immediate termination is needed.
+
 ## Limit child environment inheritance
 
 Set `inheritEnv: false` on a stdio server to pass only safe OS launch variables
